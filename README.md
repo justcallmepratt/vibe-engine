@@ -84,12 +84,13 @@ It **never** deletes anything and **never** changes Liked Songs.
    - `data/unmatched.tsv`: the songs it couldn't match, each with a reason, for you to review
 4. **Apply** (only with `--apply`): adds the matches, 100 per request, to playlists of at most 9,900 songs each, which keeps them under Spotify's 10,000-track cap.
 
-Every step saves its progress, so you can stop the script with Ctrl-C and run it again to continue where it left off.
+Every step saves its progress to the local Postgres state store, so you can stop the script with Ctrl-C and run it again to continue where it left off. Each run is logged in the `runs` table.
 
 ### Requirements
 
 - macOS with the Music app (to export your library)
 - Python 3.11 or newer
+- PostgreSQL 18 running locally (Homebrew), for the state store
 - a Spotify account, plus an app in the [Spotify developer dashboard](https://developer.spotify.com/dashboard)
 
 ### Setup
@@ -101,8 +102,18 @@ Every step saves its progress, so you can stop the script with Ctrl-C and run it
    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
    ```
 
-3. **Configure it:** copy `.env.example` to `.env` and paste in your Client ID.
-4. **Export your Apple Music library** to `data/apple_music_tracks.tsv`. This is a tab-separated file with the columns `title`, `artist`, `album` and `duration_s`. The bulk AppleScript export is in [Exporting the Apple Music library](#exporting-the-apple-music-library).
+3. **Start the state store** (Homebrew PostgreSQL 18 on port 5433, so it can't clash with another Postgres on 5432):
+
+   ```bash
+   brew install postgresql@18
+   sed -i '' -E 's/^#?port = [0-9]+/port = 5433/' /opt/homebrew/var/postgresql@18/postgresql.conf
+   brew services start postgresql@18
+   /opt/homebrew/opt/postgresql@18/bin/createdb -p 5433 vibe_engine
+   ```
+
+   The script creates its tables on first run from `schema.sql`. To use a different database, set `DATABASE_URL`. Back it up with `pg_dump -p 5433 -Fc vibe_engine > vibe_engine.dump`.
+4. **Configure it:** copy `.env.example` to `.env` and paste in your Client ID.
+5. **Export your Apple Music library** to `data/apple_music_tracks.tsv`. This is a tab-separated file with the columns `title`, `artist`, `album` and `duration_s`. The bulk AppleScript export is in [Exporting the Apple Music library](#exporting-the-apple-music-library).
 
 ### Run
 
@@ -118,7 +129,7 @@ The first run opens a browser so you can sign in to Spotify. Then look over `dat
 .venv/bin/python add_missing.py --apply
 ```
 
-Add `--refresh` to read your Spotify library again instead of using the cached snapshot.
+Add `--refresh` to read your Spotify library again instead of using the cached snapshot. Progress files from versions before the state store existed (`data/*.json`) load once with `--import-json`.
 
 ### Exporting the Apple Music library
 
@@ -156,26 +167,30 @@ Among the candidates that pass, it ranks an exact title first, then explicit ove
 
 - **Dry run first:** writing to Spotify always takes a separate `--apply`, after you've reviewed the output. Jobs propose and you approve.
 - **One writer per playlist:** the script writes only to the playlists it creates, never to playlists you curate by hand.
-- **Resumable:** progress is saved every 100 songs, so a stopped run continues from the last save.
+- **Local state store:** a PostgreSQL 18 database on your Mac records the library snapshot, every match with its reason, the playlists the tool owns, every track it added (in order) and a log of runs. Spotify is a projection of that state. It runs locally rather than in the cloud so your listening data stays on your machine, and because it is plain Postgres the schema can move to a hosted database unchanged.
+- **Resumable:** matches are saved every 100 songs, and each batch of added tracks is recorded as soon as Spotify accepts it, so a stopped run continues from the last save.
 - **Rate limits:** spotipy waits out Spotify's 429 responses. A heartbeat line in the log shows when the script is paused for this, so a pause doesn't look like a crash.
-- **Private by default:** your library, the match results and the Spotify token stay in `data/`, which git ignores.
+- **Private by default:** your library, the match results and the Spotify token stay on your Mac: in the local database, or in `data/`, which git ignores.
 
 ## Project layout
 
 ```text
 add_missing.py           # tool 1: find and add missing Apple Music songs
-tests/                   # offline tests with a fake Spotify client
+store.py                 # state store: PgStore (PostgreSQL) and MemoryStore (tests)
+schema.sql               # tables: library_snapshot, match_results, managed_playlists, added_tracks, runs
+tests/                   # tests with a fake Spotify client
 requirements.txt
-.env.example             # SPOTIPY_CLIENT_ID and SPOTIPY_REDIRECT_URI
+.env.example             # SPOTIPY_CLIENT_ID, SPOTIPY_REDIRECT_URI, DATABASE_URL
 data/                    # your library, results and token (git-ignored)
 ```
 
 ## Testing
 
-The tests run offline, using a fake Spotify client and no network:
+The tests use a fake Spotify client and never touch the network. They run against an in-memory store, and also against real PostgreSQL when `TEST_DATABASE_URL` is set:
 
 ```bash
 python3 tests/test_add_missing.py
+TEST_DATABASE_URL=postgresql://localhost:5433/vibe_engine_test python3 tests/test_add_missing.py
 ```
 
 They cover:
@@ -186,14 +201,16 @@ They cover:
 - explicit over clean
 - the duration tolerance
 - splitting songs across playlists at the size cap, and resuming after a stop
+- the Postgres store: snapshots replace rather than append, re-searches overwrite, the run log, and importing older JSON progress
 
-CI runs them on every push.
+CI runs them on every push, with a PostgreSQL 18 service.
 
 ## Roadmap
 
 - [x] Find and add missing Apple Music songs (`add_missing.py`)
 - [ ] Merge the remaining duplicate playlists (merge first, then delete, after checking each one)
-- [ ] Local state store: a Postgres database holding what each playlist should contain, a suggestions queue (proposed → approved → applied) and a run log
+- [x] Local state store (PostgreSQL 18): library snapshot, matches, owned playlists, added tracks, run log
+- [ ] Extend the state store with what each vibe playlist should contain and a suggestions queue (proposed → approved → applied)
 - [ ] Fill and order the 12 vibe playlists, with the energy arc for Group playlists
 - [ ] A taste profile from Spotify's Extended Streaming History
 - [ ] A reconciler that compares what each playlist should hold with what Spotify has, using `snapshot_id` so concurrent edits are never overwritten

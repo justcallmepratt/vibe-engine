@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Add Apple Music songs that are missing from Spotify to private playlists.
 
-Steps (each is resumable; progress lives in data/):
-  1. snapshot  - read Liked Songs + every playlist you own into data/spotify_library.json
+Steps (each is resumable; progress lives in the local Postgres state store, see schema.sql):
+  1. snapshot  - read Liked Songs + every playlist you own (table library_snapshot)
   2. diff      - compare data/apple_music_tracks.tsv against it -> data/missing.tsv
   3. match     - search Spotify for each missing song -> data/matches.tsv, data/unmatched.tsv
   4. apply     - add matches to "Apple Music – missing (N)" playlists (only with --apply)
@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import os
 import re
 import sys
@@ -24,12 +23,9 @@ from pathlib import Path
 
 DATA = Path(__file__).parent / "data"
 APPLE_TSV = DATA / "apple_music_tracks.tsv"
-LIBRARY_JSON = DATA / "spotify_library.json"
 MISSING_TSV = DATA / "missing.tsv"
-MATCH_STATE = DATA / "match_state.json"
 MATCHES_TSV = DATA / "matches.tsv"
 UNMATCHED_TSV = DATA / "unmatched.tsv"
-APPLY_STATE = DATA / "apply_state.json"
 
 PLAYLIST_PREFIX = "Apple Music – missing"
 PLAYLIST_CAP = 9_900  # Spotify caps playlists at 10,000 tracks
@@ -132,11 +128,11 @@ def _paged(sp, page):
         page = sp.next(page) if page.get("next") else None
 
 
-def snapshot(sp, refresh: bool) -> set[str]:
-    if LIBRARY_JSON.exists() and not refresh:
-        keys = json.loads(LIBRARY_JSON.read_text())["keys"]
-        print(f"[snapshot] using cached library ({len(keys):,} songs); --refresh to re-read")
-        return set(keys)
+def snapshot(sp, store, refresh: bool) -> set[str]:
+    cached = store.library_keys()
+    if cached and not refresh:
+        print(f"[snapshot] using cached library ({len(cached):,} songs); --refresh to re-read")
+        return cached
 
     keys: set[str] = set()
 
@@ -160,7 +156,7 @@ def snapshot(sp, refresh: bool) -> set[str]:
         for item in _paged(sp, page):
             take(item.get("track"))
 
-    LIBRARY_JSON.write_text(json.dumps({"taken_at": time.time(), "keys": sorted(keys)}))
+    store.save_library(keys)
     print(f"[snapshot] {len(keys):,} unique songs already in Spotify")
     return keys
 
@@ -250,8 +246,9 @@ def _q(s: str) -> str:
     return s.replace('"', " ").strip()
 
 
-def match(sp, missing: list[dict]) -> list[str]:
-    state = json.loads(MATCH_STATE.read_text()) if MATCH_STATE.exists() else {}
+def match(sp, store, missing: list[dict]) -> list[str]:
+    state = store.match_results()
+    pending: dict[str, dict] = {}
     todo = [r for r in missing if key(r["title"], r["artist"] or "") not in state]
     print(f"[match] {len(state):,} already searched, {len(todo):,} to go")
     for i, r in enumerate(todo, 1):
@@ -265,14 +262,15 @@ def match(sp, missing: list[dict]) -> list[str]:
                 break
             if reason == "not found":
                 reason = why
-        state[key(t, a)] = (
+        state[key(t, a)] = pending[key(t, a)] = (
             {"uri": hit["uri"], "name": hit["name"], "artist": hit["artists"][0]["name"],
              "explicit": bool(hit.get("explicit"))}
             if hit else {"uri": None, "reason": reason}
         )
         _progress()
         if i % 100 == 0 or i == len(todo):
-            MATCH_STATE.write_text(json.dumps(state))
+            store.save_matches(pending)
+            pending.clear()
             found = sum(bool(v and v.get("uri")) for v in state.values())
             print(f"  {i:,}/{len(todo):,} searched · {found:,} matched so far")
 
@@ -297,49 +295,66 @@ def match(sp, missing: list[dict]) -> list[str]:
     return uris
 
 
-def apply(sp, uris: list[str]) -> None:
-    state = json.loads(APPLY_STATE.read_text()) if APPLY_STATE.exists() else {"playlists": [], "added": []}
-    added = list(state["added"])
+def apply(sp, store, uris: list[str]) -> None:
+    playlists = store.managed_playlists()
+    added = store.added_uris()
     done = set(added)
     todo = [u for u in uris if u not in done]
     print(f"[apply] {len(added):,} already added, {len(todo):,} to add")
     me = sp.current_user()["id"]
     while todo:
         part = len(added) // PLAYLIST_CAP
-        while len(state["playlists"]) <= part:
-            n = len(state["playlists"]) + 1
+        while len(playlists) <= part:
+            n = len(playlists) + 1
             pl = sp.user_playlist_create(me, f"{PLAYLIST_PREFIX} ({n})", public=False,
                                          description="Songs from Apple Music that weren't in Spotify yet.")
-            state["playlists"].append(pl["id"])
-            APPLY_STATE.write_text(json.dumps(state))
+            store.add_playlist(pl["id"], f"{PLAYLIST_PREFIX} ({n})")
+            playlists.append(pl["id"])
             print(f"  created playlist {PLAYLIST_PREFIX} ({n})")
         room = PLAYLIST_CAP - len(added) % PLAYLIST_CAP
         batch, todo = todo[:min(100, room)], todo[min(100, room):]
-        sp.playlist_add_items(state["playlists"][part], batch)
+        sp.playlist_add_items(playlists[part], batch)
+        store.add_tracks(playlists[part], batch)  # recorded right after Spotify accepts them
         _progress()
         added.extend(batch)
-        state["added"] = added
-        APPLY_STATE.write_text(json.dumps(state))
         if len(added) % 1000 < len(batch):
             print(f"  {len(added):,} added")
-    print(f"[apply] done: {len(added):,} songs across {len(state['playlists'])} playlist(s)")
+    print(f"[apply] done: {len(added):,} songs across {len(playlists)} playlist(s)")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true", help="add matched songs to playlists")
     ap.add_argument("--refresh", action="store_true", help="re-read the Spotify library")
+    ap.add_argument("--import-json", action="store_true",
+                    help="one-off: load progress files from older versions (data/*.json) into Postgres")
     args = ap.parse_args()
 
-    _start_heartbeat()
-    sp = client()
-    have = snapshot(sp, args.refresh)
-    missing = diff(read_apple(), have)
-    uris = match(sp, missing)
-    if args.apply:
-        apply(sp, uris)
-    else:
-        print("\nDry run: nothing changed in Spotify. Check data/matches.tsv, then rerun with --apply.")
+    from store import PgStore, import_json
+
+    store = PgStore()
+    if args.import_json:
+        print(f"[import] {import_json(store, DATA)}")
+        return
+
+    run_id = store.start_run("apply" if args.apply else "dry-run")
+    stats: dict = {}
+    try:
+        _start_heartbeat()
+        sp = client()
+        have = snapshot(sp, store, args.refresh)
+        missing = diff(read_apple(), have)
+        uris = match(sp, store, missing)
+        stats = {"library": len(have), "missing": len(missing), "matched": len(uris)}
+        if args.apply:
+            apply(sp, store, uris)
+            stats["added_total"] = len(store.added_uris())
+        else:
+            print("\nDry run: nothing changed in Spotify. Check data/matches.tsv, then rerun with --apply.")
+    except BaseException as e:
+        store.finish_run(run_id, "failed", {**stats, "error": type(e).__name__})
+        raise
+    store.finish_run(run_id, "done", stats)
 
 
 if __name__ == "__main__":

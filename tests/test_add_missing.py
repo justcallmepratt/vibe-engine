@@ -1,3 +1,4 @@
+import sys
 import importlib.util, json, tempfile
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("am", Path(__file__).resolve().parent.parent / "add_missing.py")
@@ -35,8 +36,10 @@ assert am.best_match([T("Song", ["X"], "far", 300_000)], "Song", "X", 200) == (N
 # no duration known -> still matches
 assert bm([T("Song", ["X"], "a", 300_000)], "Song", "X", None)["uri"] == "a"
 
-# apply: split across playlists at the cap, resumable
-d = Path(tempfile.mkdtemp()); am.APPLY_STATE = d / "s.json"; am.PLAYLIST_CAP = 250
+# apply: split across playlists at the cap, resumable (in-memory store)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from store import MemoryStore
+am.PLAYLIST_CAP = 250
 class FakeSP:
     def __init__(s): s.pl = {}
     def current_user(s): return {"id": "me"}
@@ -44,9 +47,36 @@ class FakeSP:
         i = f"p{len(s.pl)}"; s.pl[i] = []; return {"id": i}
     def playlist_add_items(s, pid, items):
         assert len(items) <= 100; s.pl[pid] += items
-sp = FakeSP(); uris = [f"spotify:track:{i}" for i in range(600)]
-am.apply(sp, uris[:300]); am.apply(sp, uris)  # second call resumes
-sizes = [len(v) for v in sp.pl.values()]
-assert sizes == [250, 250, 100], sizes
-assert sum(sp.pl.values(), []) == uris
+def check_apply(store):
+    sp = FakeSP(); uris = [f"spotify:track:{i}" for i in range(600)]
+    am.apply(sp, store, uris[:300]); am.apply(sp, store, uris)  # second call resumes
+    assert [len(v) for v in sp.pl.values()] == [250, 250, 100], [len(v) for v in sp.pl.values()]
+    assert sum(sp.pl.values(), []) == uris
+    assert store.added_uris() == uris and len(store.managed_playlists()) == 3
+check_apply(MemoryStore())
+
+# the same behaviour against real Postgres, when TEST_DATABASE_URL is set (CI sets it)
+import os
+dsn = os.environ.get("TEST_DATABASE_URL")
+if dsn:
+    from store import PgStore, import_json
+    pg = PgStore(dsn)
+    pg.conn.execute("TRUNCATE added_tracks, managed_playlists, match_results, library_snapshot, runs")
+    check_apply(pg)
+    pg.save_library({"a|x", "b|y"}); pg.save_library({"c|z"})  # snapshot replaces, not appends
+    assert pg.library_keys() == {"c|z"}
+    pg.save_matches({"c|z": {"uri": "spotify:track:1", "name": "C", "artist": "Z", "explicit": True},
+                     "d|w": {"uri": None, "reason": "duration off by 40s"}})
+    pg.save_matches({"d|w": {"uri": None, "reason": "not found"}})  # re-search overwrites
+    assert pg.match_results()["d|w"] == {"uri": None, "reason": "not found"}
+    assert pg.match_results()["c|z"]["explicit"] is True
+    rid = pg.start_run("dry-run"); pg.finish_run(rid, "done", {"matched": 1})
+    assert pg.conn.execute("SELECT status, stats->>'matched' FROM runs WHERE id = %s", (rid,)).fetchone() == ("done", "1")
+    import tempfile, json as _j
+    d = Path(tempfile.mkdtemp())
+    (d / "spotify_library.json").write_text(_j.dumps({"keys": ["e|v"]}))
+    (d / "match_state.json").write_text(_j.dumps({"e|v": None, "f|u": {"uri": "spotify:track:2", "name": "F", "artist": "U", "explicit": False}}))
+    assert import_json(pg, d) == {"library": 1, "matches": 2}
+    assert pg.match_results()["e|v"] == {"uri": None, "reason": "not found"}
+    print("postgres store tests passed")
 print("all tests passed")
