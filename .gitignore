@@ -1,0 +1,7 @@
+# Personal listening data, match results and the Spotify sign-in token stay local
+data/
+.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
