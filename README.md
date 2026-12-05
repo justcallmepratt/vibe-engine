@@ -169,7 +169,8 @@ Among the candidates that pass, it ranks an exact title first, then explicit ove
 - **One writer per playlist:** the script writes only to the playlists it creates, never to playlists you curate by hand.
 - **Local state store:** a PostgreSQL 18 database on your Mac records the library snapshot, every match with its reason, the playlists the tool owns, every track it added (in order) and a log of runs. Spotify is a projection of that state. It runs locally rather than in the cloud so your listening data stays on your machine, and because it is plain Postgres the schema can move to a hosted database unchanged.
 - **Resumable:** matches are saved every 100 songs, and each batch of added tracks is recorded as soon as Spotify accepts it, so a stopped run continues from the last save.
-- **Rate limits:** spotipy waits out Spotify's 429 responses. A heartbeat line in the log shows when the script is paused for this, so a pause doesn't look like a crash.
+- **Rate limits:** the script waits out short Spotify 429 pauses, and a heartbeat line in the log shows when it's paused, so a pause doesn't look like a crash. If Spotify asks for a wait longer than 10 minutes (it can block an app for about 24 hours), the run saves its progress, logs itself as rate-limited in `runs`, and exits with the time to try again, instead of hanging.
+- **One run at a time:** each run takes a Postgres advisory lock. A second copy started while one is going stops immediately, because two runs double the requests and can get the app blocked. The lock is released when the run ends, even if it crashes.
 - **Private by default:** your library, the match results and the Spotify token stay on your Mac: in the local database, or in `data/`, which git ignores.
 
 ## Project layout

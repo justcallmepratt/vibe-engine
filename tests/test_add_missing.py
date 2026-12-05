@@ -55,6 +55,21 @@ def check_apply(store):
     assert store.added_uris() == uris and len(store.managed_playlists()) == 3
 check_apply(MemoryStore())
 
+# one run at a time
+m = MemoryStore(); assert m.try_lock() and not m.try_lock()
+
+# a long Spotify wait ends the run; a short one is waited out
+from urllib3 import HTTPResponse
+Capped = am.capped_retry_class()
+r = Capped(total=3, status=3, status_forcelist=(429,))
+try:
+    r.sleep_for_retry(HTTPResponse(status=429, headers={"Retry-After": "85855"}))
+    raise AssertionError("expected RateLimitTooLong")
+except am.RateLimitTooLong as e:
+    assert e.seconds == 85855
+assert r.sleep_for_retry(HTTPResponse(status=429, headers={"Retry-After": "0"})) in (True, False)
+assert am.spotify_class().__name__ == "CappedSpotify"
+
 # the same behaviour against real Postgres, when TEST_DATABASE_URL is set (CI sets it)
 import os
 dsn = os.environ.get("TEST_DATABASE_URL")
@@ -78,5 +93,10 @@ if dsn:
     (d / "match_state.json").write_text(_j.dumps({"e|v": None, "f|u": {"uri": "spotify:track:2", "name": "F", "artist": "U", "explicit": False}}))
     assert import_json(pg, d) == {"library": 1, "matches": 2}
     assert pg.match_results()["e|v"] == {"uri": None, "reason": "not found"}
+    a, b = PgStore(dsn), PgStore(dsn)
+    assert a.try_lock() and not b.try_lock()  # second run is refused
+    a.conn.close()
+    assert b.try_lock()  # released when the first run's connection closes
+    b.conn.close()
     print("postgres store tests passed")
 print("all tests passed")

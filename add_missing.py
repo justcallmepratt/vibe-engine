@@ -99,8 +99,54 @@ def _start_heartbeat(every_s: int = 60) -> None:
 
 # ---------------------------------------------------------------- spotify
 
-def client():
+MAX_WAIT_S = 600  # a longer Spotify rate-limit wait ends the run instead of hanging
+
+
+class RateLimitTooLong(Exception):
+    """Spotify asked for a wait longer than MAX_WAIT_S (e.g. a 24-hour app block)."""
+
+    def __init__(self, seconds: float):
+        super().__init__(f"Spotify asked to wait {seconds:.0f}s")
+        self.seconds = seconds
+
+
+def capped_retry_class():
+    from urllib3.util.retry import Retry
+
+    class CappedRetry(Retry):
+        def sleep_for_retry(self, response):
+            # read the header ourselves: urllib3 caps get_retry_after() at 6 hours
+            raw = (response.headers.get("Retry-After") or "").strip() if response is not None else ""
+            wait = float(raw) if raw.replace(".", "", 1).isdigit() else self.get_retry_after(response)
+            if wait and wait > MAX_WAIT_S:
+                raise RateLimitTooLong(wait)
+            return super().sleep_for_retry(response)
+
+    return CappedRetry
+
+
+def spotify_class():
+    import requests
     import spotipy
+
+    class CappedSpotify(spotipy.Spotify):
+        """spotipy.Spotify whose retries refuse waits longer than MAX_WAIT_S."""
+
+        def _build_session(self):
+            self._session = requests.Session()
+            retry = capped_retry_class()(
+                total=self.retries, connect=None, read=False,
+                allowed_methods=frozenset(["GET", "POST", "PUT", "DELETE"]),
+                status=self.status_retries, backoff_factor=self.backoff_factor,
+                status_forcelist=self.status_forcelist,
+            )
+            adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+            self._session.mount("http://", adapter)
+            self._session.mount("https://", adapter)
+
+    return CappedSpotify
+
+def client():
     from spotipy.oauth2 import SpotifyPKCE
 
     env = Path(__file__).parent / ".env"
@@ -119,7 +165,7 @@ def client():
         cache_path=str(DATA / ".spotify_token"),
         open_browser=True,
     )
-    return spotipy.Spotify(auth_manager=auth, retries=10, status_retries=10, backoff_factor=0.5)
+    return spotify_class()(auth_manager=auth, retries=10, status_retries=10, backoff_factor=0.5)
 
 
 def _paged(sp, page):
@@ -337,6 +383,10 @@ def main() -> None:
         print(f"[import] {import_json(store, DATA)}")
         return
 
+    if not store.try_lock():
+        sys.exit("Another add_missing.py run is already going. Let it finish, or stop it, before starting "
+                 "another: two runs at once double the requests and can get the app blocked by Spotify.")
+
     run_id = store.start_run("apply" if args.apply else "dry-run")
     stats: dict = {}
     try:
@@ -351,6 +401,13 @@ def main() -> None:
             stats["added_total"] = len(store.added_uris())
         else:
             print("\nDry run: nothing changed in Spotify. Check data/matches.tsv, then rerun with --apply.")
+    except RateLimitTooLong as e:
+        from datetime import datetime, timedelta
+
+        retry_at = datetime.now() + timedelta(seconds=e.seconds)
+        store.finish_run(run_id, "failed", {**stats, "error": "rate_limited", "retry_at": retry_at.isoformat()})
+        sys.exit(f"\nSpotify has paused this app for about {e.seconds / 3600:.1f} hours. Progress is saved. "
+                 f"Run the same command again after {retry_at:%a %b %d, %I:%M %p}.")
     except BaseException as e:
         store.finish_run(run_id, "failed", {**stats, "error": type(e).__name__})
         raise

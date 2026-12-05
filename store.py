@@ -50,6 +50,12 @@ class MemoryStore:
                 self.added.append(u)
                 self.added_to[u] = playlist_id
 
+    def try_lock(self) -> bool:
+        if getattr(self, "_locked", False):
+            return False
+        self._locked = True
+        return True
+
     def start_run(self, command: str) -> int:
         self.runs.append({"command": command, "status": "running", "stats": {}})
         return len(self.runs)
@@ -123,6 +129,12 @@ class PgStore:
                 "INSERT INTO added_tracks (spotify_uri, playlist_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                 [(u, playlist_id) for u in uris],
             )
+
+    LOCK_KEY = 7_342_001  # any fixed number; one add_missing.py run per database at a time
+
+    def try_lock(self) -> bool:
+        """Session-level advisory lock: released automatically when the run's connection closes."""
+        return self.conn.execute("SELECT pg_try_advisory_lock(%s)", (self.LOCK_KEY,)).fetchone()[0]
 
     def start_run(self, command: str) -> int:
         return self.conn.execute("INSERT INTO runs (command) VALUES (%s) RETURNING id", (command,)).fetchone()[0]
