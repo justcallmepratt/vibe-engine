@@ -26,5 +26,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m py_compile add_missing.py store.py
+      - run: python -m py_compile add_missing.py save_favorites.py store.py
       - run: python tests/test_add_missing.py
+      - run: python tests/test_save_favorites.py

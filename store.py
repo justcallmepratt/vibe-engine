@@ -1,6 +1,6 @@
 """State store for Vibe Engine: local PostgreSQL, with an in-memory twin for tests.
 
-Both classes expose the same methods, so add_missing.py never knows which one it has.
+Both classes expose the same methods, so the scripts never know which one they have.
 """
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ class MemoryStore:
         self.added: list[str] = []
         self.added_to: dict[str, str] = {}
         self.runs: list[dict] = []
+        self.liked: dict[str, str] = {}
+        self.saves: list[str] = []
 
     def library_keys(self) -> set[str]:
         return set(self.library)
@@ -49,6 +51,18 @@ class MemoryStore:
             if u not in self.added_to:
                 self.added.append(u)
                 self.added_to[u] = playlist_id
+
+    def liked_tracks(self) -> dict[str, str]:
+        return dict(self.liked)
+
+    def save_liked(self, tracks: dict[str, str]) -> None:
+        self.liked = dict(tracks)
+
+    def saved_favorites(self) -> list[str]:
+        return list(self.saves)
+
+    def add_saved_favorites(self, uris: list[str]) -> None:
+        self.saves.extend(u for u in uris if u not in self.saves)
 
     def try_lock(self) -> bool:
         if getattr(self, "_locked", False):
@@ -130,7 +144,26 @@ class PgStore:
                 [(u, playlist_id) for u in uris],
             )
 
-    LOCK_KEY = 7_342_001  # any fixed number; one add_missing.py run per database at a time
+    def liked_tracks(self) -> dict[str, str]:
+        """Liked Songs as {spotify_uri: song_key}."""
+        return dict(self.conn.execute("SELECT spotify_uri, song_key FROM liked_snapshot"))
+
+    def save_liked(self, tracks: dict[str, str]) -> None:
+        with self.conn.transaction():
+            self.conn.execute("TRUNCATE liked_snapshot")
+            with self.conn.cursor().copy("COPY liked_snapshot (spotify_uri, song_key) FROM STDIN") as cp:
+                for uri, k in tracks.items():
+                    cp.write_row((uri, k))
+
+    def saved_favorites(self) -> list[str]:
+        return [r[0] for r in self.conn.execute("SELECT spotify_uri FROM liked_saves ORDER BY saved_at, spotify_uri")]
+
+    def add_saved_favorites(self, uris: list[str]) -> None:
+        with self.conn.transaction(), self.conn.cursor() as cur:
+            cur.executemany("INSERT INTO liked_saves (spotify_uri) VALUES (%s) ON CONFLICT DO NOTHING",
+                            [(u,) for u in uris])
+
+    LOCK_KEY = 7_342_001  # any fixed number; one Spotify run (any tool) per database at a time
 
     def try_lock(self) -> bool:
         """Session-level advisory lock: released automatically when the run's connection closes."""

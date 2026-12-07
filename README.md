@@ -10,7 +10,7 @@ Vibe Engine takes a music library spread across Apple Music and Spotify and make
 
 Spotify's own tools (Smart Reorder, Mix, Prompted Playlist) sort by tempo and key, or by a prompt. None of them plans a mood or energy arc across a whole set, and libraries imported from other services end up full of duplicates. Vibe Engine fills those gaps.
 
-> **Status:** in progress. The first tool, **`add_missing.py`**, is built and tested. Playlist building, reordering and the weekly chart agent come next (see [Roadmap](#roadmap)).
+> **Status:** in progress. Two tools are built and tested: **`add_missing.py`** and **`save_favorites.py`**. Playlist building, reordering and the weekly chart agent come next (see [Roadmap](#roadmap)).
 
 ---
 
@@ -19,6 +19,7 @@ Spotify's own tools (Smart Reorder, Mix, Prompted Playlist) sort by tempo and ke
 - [How it works](#how-it-works)
 - [The 12 vibes](#the-12-vibes)
 - [Tool 1: add missing Apple Music songs](#tool-1-add-missing-apple-music-songs)
+- [Tool 2: Favorites to Liked Songs](#tool-2-favorites-to-liked-songs)
 - [Matching rules](#matching-rules)
 - [Design decisions](#design-decisions)
 - [Project layout](#project-layout)
@@ -147,6 +148,51 @@ end tell
 
 On the author's library this read 62,042 tracks in a few seconds, which came down to 54,854 unique songs once duplicates by title and artist were removed.
 
+## Tool 2: Favorites to Liked Songs
+
+Apple Music's **Favorites** are Spotify's **Liked Songs**. `save_favorites.py` saves the Favorites that aren't liked yet, using the same [matching rules](#matching-rules) as tool 1.
+
+It only **adds** to Liked Songs. It never removes a like and never touches a playlist. A song that is already liked stays as it is, so nothing is duplicated.
+
+### What it does
+
+1. **Liked:** reads Liked Songs once and caches it in the state store (`--refresh` reads it again).
+2. **Diff:** finds the Favorites that aren't liked, by title and first artist, and writes `data/favorites_missing.tsv`.
+3. **Match:** searches Spotify for each one, and writes `data/favorites_matches.tsv` and `data/favorites_unmatched.tsv`. Searches are shared with tool 1 through `match_results`, so a song tool 1 already searched costs no request. A match that turns out to be liked already is skipped.
+4. **Save** (only with `--apply`): saves the matches to Liked Songs, 40 per request. Each batch is recorded as soon as Spotify accepts it, so a stopped run continues where it left off. It uses Spotify's 2026 endpoint, `PUT /me/library`, and falls back to the older `PUT /me/tracks` only if the new one isn't there.
+
+It shares the run lock with tool 1, so the two can never run at the same time.
+
+### Export your Favorites
+
+Export them to `data/apple_music_favorites.tsv`, with the same columns as the full library export (`title`, `artist`, `album`, `duration_s`). Ask the Music app for only the favorited tracks:
+
+```applescript
+tell application "Music"
+  set lp to library playlist 1
+  set ns to name of (every track of lp whose favorited is true)
+  set ars to artist of (every track of lp whose favorited is true)
+  set als to album of (every track of lp whose favorited is true)
+  set ds to duration of (every track of lp whose favorited is true)
+end tell
+```
+
+On macOS versions before Sonoma the property is called `loved` instead of `favorited`.
+
+### Run
+
+Once you've signed in again (the first run asks for the `user-library-modify` permission), start with a dry run:
+
+```bash
+.venv/bin/python save_favorites.py
+```
+
+Check `data/favorites_matches.tsv` and `data/favorites_unmatched.tsv`, then save:
+
+```bash
+.venv/bin/python save_favorites.py --apply
+```
+
 ---
 
 ## Matching rules
@@ -177,8 +223,10 @@ Among the candidates that pass, it ranks an exact title first, then explicit ove
 
 ```text
 add_missing.py           # tool 1: find and add missing Apple Music songs
+save_favorites.py        # tool 2: save Apple Music Favorites to Liked Songs
 store.py                 # state store: PgStore (PostgreSQL) and MemoryStore (tests)
-schema.sql               # tables: library_snapshot, match_results, managed_playlists, added_tracks, runs
+schema.sql               # tables: library_snapshot, match_results, managed_playlists, added_tracks, runs,
+                         #         liked_snapshot, liked_saves
 tests/                   # tests with a fake Spotify client
 requirements.txt
 .env.example             # SPOTIPY_CLIENT_ID, SPOTIPY_REDIRECT_URI, DATABASE_URL
@@ -190,8 +238,9 @@ data/                    # your library, results and token (git-ignored)
 The tests use a fake Spotify client and never touch the network. They run against an in-memory store, and also against real PostgreSQL when `TEST_DATABASE_URL` is set:
 
 ```bash
-python3 tests/test_add_missing.py
-TEST_DATABASE_URL=postgresql://localhost:5433/vibe_engine_test python3 tests/test_add_missing.py
+python3 tests/test_add_missing.py && python3 tests/test_save_favorites.py
+export TEST_DATABASE_URL=postgresql://localhost:5433/vibe_engine_test
+python3 tests/test_add_missing.py && python3 tests/test_save_favorites.py
 ```
 
 They cover:
@@ -202,6 +251,7 @@ They cover:
 - explicit over clean
 - the duration tolerance
 - splitting songs across playlists at the size cap, and resuming after a stop
+- Favorites: already-liked songs skipped (including through "(feat. …)"), earlier searches reused, saving in batches and resuming after a stop, and the fallback between Spotify's two save endpoints
 - the Postgres store: snapshots replace rather than append, re-searches overwrite, the run log, and importing older JSON progress
 
 CI runs them on every push, with a PostgreSQL 18 service.
@@ -209,6 +259,7 @@ CI runs them on every push, with a PostgreSQL 18 service.
 ## Roadmap
 
 - [x] Find and add missing Apple Music songs (`add_missing.py`)
+- [x] Save Apple Music Favorites to Liked Songs (`save_favorites.py`)
 - [ ] Merge the remaining duplicate playlists (merge first, then delete, after checking each one)
 - [x] Local state store (PostgreSQL 18): library snapshot, matches, owned playlists, added tracks, run log
 - [ ] Extend the state store with what each vibe playlist should contain and a suggestions queue (proposed → approved → applied)

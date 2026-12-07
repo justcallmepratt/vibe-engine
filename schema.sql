@@ -45,3 +45,16 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at   timestamptz NOT NULL DEFAULT now(),
     finished_at  timestamptz
 );
+
+-- Liked Songs only (save_favorites.py): what is already liked, by key and by track.
+CREATE TABLE IF NOT EXISTS liked_snapshot (
+    spotify_uri  text PRIMARY KEY,
+    song_key     text NOT NULL,
+    taken_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- Every Apple Music Favorite saved to Liked Songs, so a stopped run resumes.
+CREATE TABLE IF NOT EXISTS liked_saves (
+    spotify_uri  text PRIMARY KEY,
+    saved_at     timestamptz NOT NULL DEFAULT now()
+);
