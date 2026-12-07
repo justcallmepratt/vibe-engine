@@ -29,7 +29,8 @@ UNMATCHED_TSV = DATA / "unmatched.tsv"
 
 PLAYLIST_PREFIX = "Apple Music – missing"
 PLAYLIST_CAP = 9_900  # Spotify caps playlists at 10,000 tracks
-SCOPES = "user-library-read playlist-read-private playlist-modify-private"
+# user-library-modify is for save_favorites.py; one token serves both tools
+SCOPES = "user-library-read user-library-modify playlist-read-private playlist-modify-private"
 
 # ---------------------------------------------------------------- normalising
 
@@ -292,11 +293,16 @@ def _q(s: str) -> str:
     return s.replace('"', " ").strip()
 
 
-def match(sp, store, missing: list[dict]) -> list[str]:
+def search_all(sp, store, rows: list[dict], label: str = "match") -> dict[str, dict]:
+    """Search Spotify for every row not searched before; returns all match results by song key.
+
+    Results are shared through match_results, so a song searched by one tool is never searched again.
+    """
     state = store.match_results()
     pending: dict[str, dict] = {}
-    todo = [r for r in missing if key(r["title"], r["artist"] or "") not in state]
-    print(f"[match] {len(state):,} already searched, {len(todo):,} to go")
+    todo = list({key(r["title"], r["artist"] or ""): r for r in rows
+                 if key(r["title"], r["artist"] or "") not in state}.values())
+    print(f"[{label}] {len(rows) - len(todo):,} already searched, {len(todo):,} to go")
     for i, r in enumerate(todo, 1):
         t, a = r["title"], r["artist"] or ""
         clean_t, fa = _FEAT.sub("", t).strip(), first_artist(a)
@@ -319,7 +325,11 @@ def match(sp, store, missing: list[dict]) -> list[str]:
             pending.clear()
             found = sum(bool(v and v.get("uri")) for v in state.values())
             print(f"  {i:,}/{len(todo):,} searched · {found:,} matched so far")
+    return state
 
+
+def match(sp, store, missing: list[dict]) -> list[str]:
+    state = search_all(sp, store, missing)
     uris, matched_rows, unmatched_rows = [], [], []
     for r in missing:
         v = state.get(key(r["title"], r["artist"] or "")) or {}
